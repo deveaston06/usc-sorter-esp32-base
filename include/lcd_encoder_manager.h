@@ -1,12 +1,8 @@
-#ifndef LCD_MANAGER_H
-#define LCD_MANAGER_H
+#ifndef LCD_ENCODER_MANAGER_H
+#define LCD_ENCODER_MANAGER_H
 
 #include <Arduino.h>
-#include <LiquidCrystal.h>
-#include <iic_manager.h>
-#include <led_manager.h>
 
-// ── LCD pins ──────────────────────────────────────────────────
 #define LCD_RS 32
 #define LCD_EN 13
 #define LCD_D4 33
@@ -16,16 +12,17 @@
 #define LCD_COLS 20
 #define LCD_ROWS 4
 
-// ── Encoder pins ──────────────────────────────────────────────
 #define ENC_CLK 19
 #define ENC_DT 18
 #define ENC_SW 17
 
-// ── Timing ────────────────────────────────────────────────────
 #define DEBOUNCE_MS 50
 #define HOLD_MS 1000
 
-// ── Menu levels ───────────────────────────────────────────────
+#define ENC_DEBOUNCE_US 1000
+#define VISIBLE_ROWS 3
+#define FEEDBACK_MS 600
+
 #define LEVEL_TOP 0
 #define LEVEL_DRAWERS 1
 #define LEVEL_CONTAINERS 2
@@ -46,7 +43,7 @@
 #define PSA_CMD_IDX_REMOVE 2
 #define PSA_CMD_IDX_BACK 3
 
-// Custom Characters
+// Custom characters
 #define CHAR_ARROW 0
 #define CHAR_ARROW_UP 1
 #define CHAR_ARROW_DOWN 2
@@ -55,4 +52,4 @@ void lcd_encoder_init();
 void encoder_update();
 void encoder_requestRedraw();
 
-#endif // !LCD_MANAGER_H
+#endif
