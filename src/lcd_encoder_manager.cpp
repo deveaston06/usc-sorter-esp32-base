@@ -44,9 +44,9 @@ static void IRAM_ATTR onEncoderClk() {
         return;
     lastEncUs = now;
     if (digitalRead(ENC_DT) == HIGH)
-        encDelta++;
+        encDelta = encDelta + 1;
     else
-        encDelta--;
+        encDelta = encDelta - 1;
 }
 
 static uint8_t listLength() {
