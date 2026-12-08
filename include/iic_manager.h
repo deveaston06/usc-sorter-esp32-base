@@ -48,6 +48,8 @@ static const int8_t PIN_ALERT = 23;
 #define LED_RED 2
 #define LED_BLUE 3
 
+#define UDID_HEX_SIZE 19
+
 
 void iic_init();
 bool iic_update(); // returns true when drawers or containers changed
@@ -73,5 +75,10 @@ bool iic_isPSAByUDID(const uint8_t *udid);
 bool iic_isPSAAvailable(uint8_t idx);
 uint8_t iic_getPSADrawerAddr(uint8_t idx);
 uint8_t iic_getPSATinyAddr(uint8_t idx);
+
+void iic_udidToHex(const uint8_t *udid, char *out);
+bool iic_hexToUdid(const char *hex, uint8_t *udid);
+bool iic_findTiny(const uint8_t *udid, uint8_t &drawerAddr, uint8_t &tinyAddr);
+void iic_setAllRed();
 
 #endif

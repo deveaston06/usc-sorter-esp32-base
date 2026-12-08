@@ -285,6 +285,54 @@ char iic_getLedIcon(uint8_t addr) {
     }
 }
 
+static int hexNibble(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+void iic_udidToHex(const uint8_t *udid, char *out) {
+  static const char digits[] = "0123456789ABCDEF";
+  for (uint8_t i = 0; i < ARC_UDID_SIZE; i++) {
+    out[2 * i] = digits[udid[i] >> 4];
+    out[2 * i + 1] = digits[udid[i] & 0x0F];
+  }
+  out[2 * ARC_UDID_SIZE] = '\0';
+}
+
+bool iic_hexToUdid(const char *hex, uint8_t *udid) {
+  if (!hex || strlen(hex) != 2 * ARC_UDID_SIZE)
+    return false;
+  for (uint8_t i = 0; i < ARC_UDID_SIZE; i++) {
+    int hi = hexNibble(hex[2 * i]);
+    int lo = hexNibble(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0)
+      return false;
+    udid[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool iic_findTiny(const uint8_t *udid, uint8_t &drawerAddr, uint8_t &tinyAddr) {
+  uint8_t di, ti;
+  if (!udid || !findTinyByUdid(udid, di, ti))
+    return false;
+  drawerAddr = drawers[di].addr;
+  tinyAddr = drawers[di].tinyAddrs[ti];
+  return true;
+}
+
+void iic_setAllRed() {
+  for (uint8_t d = 0; d < drawerCount; d++) {
+    for (uint8_t t = 0; t < drawers[d].tinyCount; t++)
+      sendLed(CMD_LED_RED, LED_RED, drawers[d].addr, drawers[d].tinyAddrs[t]);
+  }
+}
+
 // PSA management
 
 static void psaRemoveAt(uint8_t idx) {

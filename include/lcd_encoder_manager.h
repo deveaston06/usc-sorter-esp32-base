@@ -2,6 +2,11 @@
 #define LCD_ENCODER_MANAGER_H
 
 #include <Arduino.h>
+#include <LiquidCrystal.h>
+#include <iic_manager.h>
+#include <session_manager.h>
+#include <thingsboard_manager.h>
+#include <wifi_manager.h>
 
 #define LCD_RS 32
 #define LCD_EN 13
@@ -29,6 +34,8 @@
 #define LEVEL_COMMANDS 3
 #define LEVEL_PSA_LIST 4
 #define LEVEL_PSA_COMMANDS 5
+#define LEVEL_ASSOCIATE 6
+#define LEVEL_PICK 7
 
 // Drawer commands
 #define CMD_IDX_GREEN 0
