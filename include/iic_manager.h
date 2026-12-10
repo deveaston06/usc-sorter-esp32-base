@@ -27,7 +27,9 @@ static const int8_t PIN_ALERT = 23;
 #define PSA_MAX_ENTRIES 12
 
 #define ALERT_DEBOUNCE_MS 20
-#define SCAN_INTERVAL_MS 5000
+#define SCAN_INTERVAL_MS 1000
+#define SCAN_FAST_MS 250
+#define SCAN_FAST_WINDOW_MS 3000
 #define SCAN_SETTLE_MS 5
 #define PSA_PACKET_GAP_MS 10
 #define PROBE_GAP_MS 5
@@ -50,6 +52,18 @@ static const int8_t PIN_ALERT = 23;
 
 #define UDID_HEX_SIZE 19
 
+struct DrawerEntry {
+    uint8_t addr;
+    uint8_t tinyCount;
+	uint8_t udid[ARC_UDID_SIZE];
+    uint8_t tinyAddrs[MAX_TINY_PER_DRAWER];
+    uint8_t tinyUdids[MAX_TINY_PER_DRAWER][ARC_UDID_SIZE];
+};
+
+struct PSAEntry {
+    uint8_t udid[ARC_UDID_SIZE];
+    uint8_t addr;
+};
 
 void iic_init();
 bool iic_update(); // returns true when drawers or containers changed
@@ -75,6 +89,7 @@ bool iic_isPSAByUDID(const uint8_t *udid);
 bool iic_isPSAAvailable(uint8_t idx);
 uint8_t iic_getPSADrawerAddr(uint8_t idx);
 uint8_t iic_getPSATinyAddr(uint8_t idx);
+const uint8_t *iic_getDrawerUDID(uint8_t idx);
 
 void iic_udidToHex(const uint8_t *udid, char *out);
 bool iic_hexToUdid(const char *hex, uint8_t *udid);

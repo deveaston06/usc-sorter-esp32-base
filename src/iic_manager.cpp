@@ -1,17 +1,5 @@
 #include <iic_manager.h>
 
-struct DrawerEntry {
-    uint8_t addr;
-    uint8_t tinyCount;
-    uint8_t tinyAddrs[MAX_TINY_PER_DRAWER];
-    uint8_t tinyUdids[MAX_TINY_PER_DRAWER][ARC_UDID_SIZE];
-};
-
-struct PSAEntry {
-    uint8_t udid[ARC_UDID_SIZE];
-    uint8_t addr;
-};
-
 static ARCBus bus(&Wire);
 
 static DrawerEntry drawers[MAX_DRAWERS];
@@ -23,6 +11,7 @@ static uint8_t psaCount = 0;
 static uint8_t ledState[ADDR_SPACE];
 static uint8_t libSeen = 0;
 static uint32_t lastScanMs = 0;
+static uint32_t fastScanUntilMs = 0;
 
 // PSA EEPROM
 
@@ -145,6 +134,7 @@ static bool fetchTinyList(DrawerEntry &d, bool &changed) {
 
     DrawerEntry next = {};
     next.addr = d.addr;
+    memcpy(next.udid, d.udid, ARC_UDID_SIZE);
     uint8_t count = buf[0];
     if (count > MAX_TINY_PER_DRAWER)
         count = MAX_TINY_PER_DRAWER;
@@ -214,6 +204,7 @@ static bool addNewDrawers() {
         DrawerEntry &d = drawers[drawerCount++];
         memset(&d, 0, sizeof(d));
         d.addr = rec.assignedAddr;
+        memcpy(d.udid, rec.udid, ARC_UDID_SIZE);
 
         bus.probe(d.addr);
         bool changed;
@@ -221,8 +212,10 @@ static bool addNewDrawers() {
         added = true;
     }
 
-    if (added)
+    if (added) {
         syncPSAAll();
+        fastScanUntilMs = millis() + SCAN_FAST_WINDOW_MS;
+    }
     return added;
 }
 
@@ -436,6 +429,10 @@ const uint8_t *iic_getTinyUDID(uint8_t drawerIdx, uint8_t tinyIdx) {
     return drawers[drawerIdx].tinyUdids[tinyIdx];
 }
 
+const uint8_t *iic_getDrawerUDID(uint8_t idx) {
+  return (idx < drawerCount) ? drawers[idx].udid : nullptr;
+}
+
 // Init and update
 
 void iic_init() {
@@ -461,7 +458,8 @@ bool iic_update() {
         changed = true;
 
     uint32_t now = millis();
-    if (now - lastScanMs >= SCAN_INTERVAL_MS) {
+    uint32_t interval = ((int32_t)(now - fastScanUntilMs) < 0) ? SCAN_FAST_MS : SCAN_INTERVAL_MS;
+    if (now - lastScanMs >= interval) {
         lastScanMs = now;
         if (periodicScan())
             changed = true;

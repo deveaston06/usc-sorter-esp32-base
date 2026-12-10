@@ -70,7 +70,8 @@ static Marquee mqRow = {0, 0, 0};
 
 static void IRAM_ATTR onEncoderClk() {
   uint32_t now = micros();
-  if (now - lastEncUs < ENC_DEBOUNCE_US)
+  // 1000us was too aggressive and merged/skipped detents on fast spins.
+  if (now - lastEncUs < 300)
     return;
   lastEncUs = now;
   if (digitalRead(ENC_DT) == HIGH)
@@ -160,15 +161,17 @@ static uint8_t listLength() {
 static void clampCursor() {
   int len = listLength();
   int rows = listRows();
-  if (len == 0) {
+  if (len <= 0) {
     cursorIdx = 0;
     scrollOffset = 0;
     return;
   }
-  if (cursorIdx < 0)
-    cursorIdx = 0;
-  if (cursorIdx >= len)
-    cursorIdx = len - 1;
+  if (cursorIdx < 0) cursorIdx = 0;
+  if (cursorIdx >= len) cursorIdx = len - 1;
+
+  if (scrollOffset < 0) scrollOffset = 0;
+  if (scrollOffset > len - 1) scrollOffset = len - 1;
+
   if (cursorIdx < scrollOffset)
     scrollOffset = cursorIdx;
   if (cursorIdx >= scrollOffset + rows)
@@ -276,7 +279,7 @@ static void headerText(char *out, size_t n) {
     snprintf(out, n, "Drawers");
     break;
   case LEVEL_CONTAINERS:
-    snprintf(out, n, "Drawer 0x%02X", iic_getDrawerAddr(selectedDrawer));
+    snprintf(out, n, "Drawer 0x%02X Slaves", iic_getDrawerAddr(selectedDrawer));
     break;
   case LEVEL_COMMANDS: {
     const uint8_t *tu = iic_getTinyUDID(selectedDrawer, selectedTiny);
@@ -358,7 +361,9 @@ static void itemText(uint8_t idx, char *out, size_t n) {
     break;
   case LEVEL_DRAWERS: {
     uint8_t a = iic_getDrawerAddr(idx);
-    snprintf(out, n, "Drawer 0x%02X [%c]", a, iic_getLedIcon(a));
+    const uint8_t *u = iic_getDrawerUDID(idx);
+    snprintf(out, n, "0x%02X %08lX [%c]", a, u ? (unsigned long)serialOf(u) : 0UL,
+             iic_getLedIcon(a));
     break;
   }
   case LEVEL_CONTAINERS:
@@ -690,11 +695,24 @@ static void handleEncoder() {
     return;
 
   int len = listLength();
-  int next = cursorIdx + move;
-  if (next >= len)
-    next = len - 1;
-  if (next < 0)
-    next = 0;
+  if (len <= 0) {
+    cursorIdx = 0;
+    scrollOffset = 0;
+    return;
+  }
+
+  int next = cursorIdx;
+  int step = (move > 0) ? 1 : -1;
+  int remaining = (move > 0) ? move : -move;
+  while (remaining-- > 0) {
+    next += step;
+    if (next >= len) { next = len - 1; break; }
+    if (next < 0)    { next = 0;       break; }
+  }
+
+  if (next == cursorIdx)
+    return;
+
   cursorIdx = next;
   clampCursor();
   marqueeReset();
@@ -705,20 +723,58 @@ static void handleButton() {
   bool state = digitalRead(ENC_SW);
   uint32_t now = millis();
 
-  if (state != lastBtnState && now - lastBtnChange >= DEBOUNCE_MS) {
-    lastBtnChange = now;
+  // Debounce: only consider a state change if it has been stable
+  // for at least DEBOUNCE_MS. Track the candidate separately.
+  static bool candidateState = HIGH;
+  static uint32_t candidateSince = 0;
+  static bool initialized = false;
+
+  if (!initialized) {
+    candidateState = state;
+    candidateSince = now;
     lastBtnState = state;
-    if (state == LOW) {
-      btnPressTime = now;
-      btnHoldFired = false;
-    } else if (!btnHoldFired) {
-      executeSelection();
-    }
+    initialized = true;
+    return;
   }
 
-  if (lastBtnState == LOW && !btnHoldFired && now - btnPressTime >= HOLD_MS) {
-    btnHoldFired = true;
-    goBack();
+  if (state != candidateState) {
+    candidateState = state;
+    candidateSince = now;
+    return; // wait to see if it stabilizes
+  }
+
+  if (candidateState == lastBtnState) {
+    return; // no stable change yet
+  }
+
+  // Stable change confirmed
+  if (now - candidateSince < DEBOUNCE_MS) {
+    return; // not yet debounced
+  }
+
+  lastBtnState = candidateState;
+
+  if (lastBtnState == LOW) {
+    // ---- PRESS ----
+    btnPressTime = now;
+    btnHoldFired = false;
+  } else {
+    // ---- RELEASE ----
+    if (!btnHoldFired) {
+      // Short press -> execute
+      executeSelection();
+    }
+    // If hold was fired, release does nothing extra.
+    btnHoldFired = false;
+  }
+}
+
+static void handleHold() {
+  if (lastBtnState == LOW && !btnHoldFired) {
+    if (millis() - btnPressTime >= HOLD_MS) {
+      btnHoldFired = true;
+      goBack();
+    }
   }
 }
 
@@ -729,10 +785,17 @@ void lcd_encoder_init() {
   lcd.createChar(CHAR_ARROW_DOWN, charArrowD);
   lcd.clear();
 
-  pinMode(ENC_CLK, INPUT_PULLUP);
-  pinMode(ENC_DT, INPUT_PULLUP);
+  pinMode(ENC_CLK, INPUT);
+  pinMode(ENC_DT, INPUT);
   pinMode(ENC_SW, INPUT_PULLUP);
+  // HW-040 does not have external pull up for SW
+
+  delay(1);
   lastBtnState = digitalRead(ENC_SW);
+  lastBtnChange = millis();
+  btnHoldFired = false;
+  btnPressTime = 0;
+
   attachInterrupt(digitalPinToInterrupt(ENC_CLK), onEncoderClk, FALLING);
 
   gotoLevel(LEVEL_TOP, 0);
@@ -741,6 +804,7 @@ void lcd_encoder_init() {
 void encoder_update() {
   handleEncoder();
   handleButton();
+  handleHold();
   syncSession();
   updateFocus();
 
