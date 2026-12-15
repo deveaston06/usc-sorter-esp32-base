@@ -11,10 +11,10 @@ constexpr uint8_t MAX_RPC_SUBSCRIPTIONS = 6U;
 constexpr uint8_t MAX_RPC_RESPONSES = 96U; // JSON slots, 89 needed for 8x8 modules
 constexpr uint32_t RECONNECT_INTERVAL_MS = 10000;
 
-constexpr size_t MAX_ATTRIBUTES = 5U;
+constexpr size_t MAX_ATTRIBUTES = 3U;
 constexpr uint64_t REQUEST_TIMEOUT_MICROSECONDS = 5000U * 1000U;
 constexpr std::array<const char *, MAX_ATTRIBUTES> SHARED_ATTRIBUTES_LIST = {
-    "host", "modules", "email", "claim_status", "claim_nonce"};
+    "host", "modules", "email"};
 
 constexpr char NVS_EMAIL_KEY[] = "owner_email";
 constexpr uint32_t CLAIM_RETRY_MS = 10000UL;
@@ -49,7 +49,6 @@ static char claimSecretKey[8];
 static ClaimState claimState = CLAIM_IDLE;
 static uint32_t claimDeadlineMs = 0;
 static uint32_t claimRetryUntilMs = 0;
-static int32_t lastClaimNonce = -1;
 static uint32_t rpcRequestId = 1;
 
 static char ownerEmail[64];
@@ -278,21 +277,10 @@ static void processSharedAttributes(const JsonObjectConst &data) {
     if (data.containsKey("modules"))
         loadModules(data["modules"].as<JsonArrayConst>());
 
-    if (data.containsKey("email"))
+    if (data.containsKey("email")) {
         setOwner(data["email"] | "");
-
-    if (data.containsKey("claim_nonce")) {
-        int32_t nonce = data["claim_nonce"] | 0;
-        if (lastClaimNonce >= 0 && nonce != lastClaimNonce) {
-            claimState = CLAIM_IDLE;
-            claimSecretKey[0] = '\0';
-        }
-        lastClaimNonce = nonce;
     }
-
-    // Handled last so "unclaimed" wins over a stale email
-    const char *status = data["claim_status"] | "";
-    if (strcmp(status, "unclaimed") == 0) {
+    else {
         clearOwner();
         claimState = CLAIM_IDLE;
         claimSecretKey[0] = '\0';
