@@ -280,23 +280,56 @@ static void processSharedAttributes(const JsonObjectConst &data) {
     if (data.containsKey("email")) {
         setOwner(data["email"] | "");
     }
-    else {
-        clearOwner();
-        claimState = CLAIM_IDLE;
-        claimSecretKey[0] = '\0';
+
+    if (data["deleted"].is<JsonArrayConst>()) {
+        JsonArrayConst deleted = data["deleted"].as<JsonArrayConst>();
+
+        for (JsonVariantConst key : deleted) {
+            const char *deletedKey = key.as<const char *>();
+
+            if (deletedKey == nullptr) {
+                continue;
+            }
+
+            if (strcmp(deletedKey, "email") == 0) {
+                clearOwner();
+                claimState = CLAIM_IDLE;
+                claimSecretKey[0] = '\0';
+            }
+        }
     }
 }
 
 static void requestTimedOut() { Serial.println("Shared attribute request timed out"); }
 
 static bool publishModules() {
-    uint8_t drawerCount = iic_getDrawerCount();
-    uint8_t containerCount = 0;
-    for (uint8_t d = 0; d < drawerCount; d++)
-        containerCount += iic_getTinyCount(d);
+    char buf[512];
+    size_t pos = 0;
+    buf[0] = '\0';
 
-    return tb.sendTelemetryData("drawers", drawerCount) &&
-            tb.sendTelemetryData("containers", containerCount);
+    uint8_t drawerCount = iic_getDrawerCount();
+    for (uint8_t d = 0; d < drawerCount; d++) {
+        uint8_t tinyCount = iic_getTinyCount(d);
+        for (uint8_t t = 0; t < tinyCount; t++) {
+            const uint8_t *udid = iic_getTinyUDID(d, t);
+            if (udid != nullptr) {
+                char hex[UDID_HEX_SIZE];
+                iic_udidToHex(udid, hex);
+
+                if (pos > 0 && pos + 1 < sizeof(buf)) {
+                    buf[pos++] = ',';
+                    buf[pos] = '\0';
+                }
+                int written = snprintf(buf + pos, sizeof(buf) - pos, "%s", hex);
+                if (written < 0 || pos + (size_t)written >= sizeof(buf)) {
+                    return false;
+                }
+                pos += (size_t)written;
+            }
+        }
+    }
+
+    return tb.sendTelemetryData("containers", buf);
 }
 
 static String loadTokenFromNvs() {
