@@ -37,6 +37,7 @@ bool tb_startClaim();
 
 const char *tb_getItemForUdid(const uint8_t *udid); // nullptr if not linked
 bool tb_sendResult(const char *method, const char *const *itemCodes,
-                   const char *const *targets, uint8_t count);
+                   const char *const *targets, uint8_t count,
+                   const char *stockEntry = nullptr);
 
 #endif

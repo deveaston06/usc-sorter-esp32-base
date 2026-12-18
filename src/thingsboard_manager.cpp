@@ -6,33 +6,37 @@ constexpr uint16_t TB_PORT = 1883U;
 constexpr char NVS_NAMESPACE[] = "tb_cfg";
 constexpr char NVS_TOKEN_KEY[] = "access_token";
 
-constexpr uint16_t MAX_MESSAGE_SIZE = 1024U;
-constexpr uint8_t MAX_RPC_SUBSCRIPTIONS = 6U;
-constexpr uint8_t MAX_RPC_RESPONSES = 96U; // JSON slots, 89 needed for 8x8 modules
+constexpr uint16_t MAX_MESSAGE_SIZE = 2048U;
+constexpr uint8_t MAX_RPC_SUBSCRIPTIONS = 8U; // 7 methods + 1 headroom
+constexpr uint8_t MAX_RPC_RESPONSES = 128U; // JSON slots, 89 needed for 8x8 modules
 constexpr uint32_t RECONNECT_INTERVAL_MS = 10000;
+constexpr uint32_t TELEMETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // 10 minutes
+constexpr size_t MAX_RESPONSE_FIELDS = 40U;   // 8 links * 3 + headroom for root/shared/email/deleted
 
-constexpr size_t MAX_ATTRIBUTES = 3U;
+constexpr size_t REQUESTED_ATTRIBUTES = 2U; // "association", "email"
+constexpr size_t MAX_ATTRIBUTE_FIELDS = 19U; // headroom for "deleted" + nested fields (inside each array element, each json object key counts too)
 constexpr uint64_t REQUEST_TIMEOUT_MICROSECONDS = 5000U * 1000U;
-constexpr std::array<const char *, MAX_ATTRIBUTES> SHARED_ATTRIBUTES_LIST = {
-    "host", "modules", "email"};
+constexpr std::array<const char *, REQUESTED_ATTRIBUTES> SHARED_ATTRIBUTES_LIST = {"association", "email"};
 
 constexpr char NVS_EMAIL_KEY[] = "owner_email";
 constexpr uint32_t CLAIM_RETRY_MS = 10000UL;
-constexpr uint8_t MAX_LINKS = 64;
+constexpr uint8_t MAX_LINKS = 8;
 
 static WiFiClient wifiClient;
 static Arduino_MQTT_Client mqttClient(wifiClient);
 static Preferences prefs;
 static Server_Side_RPC<MAX_RPC_SUBSCRIPTIONS, MAX_RPC_RESPONSES> rpc;
 static Provision<> prov;
-static Attribute_Request<2U, MAX_ATTRIBUTES> attrRequest;
-static Shared_Attribute_Update<1U, MAX_ATTRIBUTES> sharedUpdate;
+static Attribute_Request<2U, MAX_ATTRIBUTE_FIELDS> attrRequest;
+static Shared_Attribute_Update<2U, MAX_ATTRIBUTE_FIELDS> sharedUpdate;
 static const std::array<IAPI_Implementation *, 4U> apis = {&rpc, &prov, &attrRequest,
                                                            &sharedUpdate};
-static ThingsBoard tb(mqttClient, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE, Default_Max_Stack_Size, apis);
+static ThingsBoardSized<MAX_RESPONSE_FIELDS> tb( mqttClient, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE, Default_Max_Stack_Size, apis);
 
 static bool subscribed = false;
 static bool modulesDirty = true;
+static uint32_t lastTelemetryMs = 0;
+static bool hasPublishedTelemetry = false;
 static uint32_t nextAttemptMs = 0;
 
 static char deviceName[24];
@@ -263,7 +267,7 @@ static void loadModules(JsonArrayConst arr) {
         if (linkCount >= MAX_LINKS)
             break;
         JsonObjectConst o = v.as<JsonObjectConst>();
-        const char *udid = o["container_udid"] | "";
+        const char *udid = o["udid"] | "";
         const char *item = o["item_code"] | "";
         if (udid[0] == '\0')
             continue;
@@ -274,8 +278,8 @@ static void loadModules(JsonArrayConst arr) {
 }
 
 static void processSharedAttributes(const JsonObjectConst &data) {
-    if (data.containsKey("modules"))
-        loadModules(data["modules"].as<JsonArrayConst>());
+    if (data.containsKey("association"))
+        loadModules(data["association"].as<JsonArrayConst>());
 
     if (data.containsKey("email")) {
         setOwner(data["email"] | "");
@@ -494,13 +498,17 @@ const char *tb_getItemForUdid(const uint8_t *udid) {
 
 // Device initiated RPC: {"method": "picked", "params": {"list": [{"item_code", "target"}]}}
 bool tb_sendResult(const char *method, const char *const *itemCodes,
-                   const char *const *targets, uint8_t count) {
+                   const char *const *targets, uint8_t count,
+                   const char *stockEntry) {
     if (!tb.connected())
         return false;
 
-    DynamicJsonDocument doc(1024);
+    DynamicJsonDocument doc(MAX_MESSAGE_SIZE);
     doc["method"] = method;
-    JsonArray list = doc.createNestedObject("params").createNestedArray("list");
+    JsonObject params = doc.createNestedObject("params");
+    if (stockEntry && stockEntry[0] != '\0')
+        params["stock_entry"] = stockEntry;
+    JsonArray list = params.createNestedArray("list");
     for (uint8_t i = 0; i < count; i++) {
         JsonObject e = list.createNestedObject();
         e["item_code"] = itemCodes[i];
@@ -557,7 +565,7 @@ void tb_update() {
             return;
         }
 
-        static const Shared_Attribute_Callback<MAX_ATTRIBUTES> attributesCallback(
+        static const Shared_Attribute_Callback<MAX_ATTRIBUTE_FIELDS> attributesCallback(
             &processSharedAttributes, SHARED_ATTRIBUTES_LIST.cbegin(),
             SHARED_ATTRIBUTES_LIST.cend());
         if (!sharedUpdate.Shared_Attributes_Subscribe(attributesCallback)) {
@@ -566,7 +574,7 @@ void tb_update() {
             return;
         }
 
-        static const Attribute_Request_Callback<MAX_ATTRIBUTES> requestCallback(
+        static const Attribute_Request_Callback<MAX_ATTRIBUTE_FIELDS> requestCallback(
             &processSharedAttributes, REQUEST_TIMEOUT_MICROSECONDS, &requestTimedOut,
             SHARED_ATTRIBUTES_LIST);
         if (!attrRequest.Shared_Attributes_Request(requestCallback))
@@ -575,8 +583,16 @@ void tb_update() {
         subscribed = true;
     }
 
-    if (modulesDirty && publishModules())
+    uint32_t now = millis();
+    bool telemetryDue = modulesDirty ||
+                        !hasPublishedTelemetry ||
+                        (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS);
+
+    if (telemetryDue && publishModules()) {
         modulesDirty = false;
+        hasPublishedTelemetry = true;
+        lastTelemetryMs = now;
+    }
 
     tb.loop();
 }
