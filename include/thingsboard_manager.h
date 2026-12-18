@@ -36,6 +36,9 @@ uint32_t tb_getClaimRetrySeconds();
 bool tb_startClaim();
 
 const char *tb_getItemForUdid(const uint8_t *udid); // nullptr if not linked
+
+// Device initiated RPC: associated / picked / placed. count may be 0 (empty list).
+// stockEntry is only sent for picked / placed.
 bool tb_sendResult(const char *method, const char *const *itemCodes,
                    const char *const *targets, uint8_t count,
                    const char *stockEntry = nullptr);

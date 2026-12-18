@@ -1,20 +1,5 @@
 #include <lcd_encoder_manager.h>
 
-#define LCD_RS 32
-#define LCD_EN 13
-#define LCD_D4 33
-#define LCD_D5 25
-#define LCD_D6 26
-#define LCD_D7 27
-#define LCD_COLS 20
-#define LCD_ROWS 4
-
-#define ENC_CLK 19
-#define ENC_DT 18
-#define ENC_SW 17
-
-#define ENC_DEBOUNCE_US 1000
-#define FEEDBACK_MS 600
 #define REFRESH_MS 500
 #define MARQUEE_HOLD_MS 1200
 #define MARQUEE_STEP_MS 350
@@ -53,7 +38,6 @@ static volatile int encDelta = 0;
 static volatile uint32_t lastEncUs = 0;
 
 static bool lastBtnState = HIGH;
-static uint32_t lastBtnChange = 0;
 static uint32_t btnPressTime = 0;
 static bool btnHoldFired = false;
 
@@ -83,6 +67,10 @@ static void IRAM_ATTR onEncoderClk() {
 // Data helpers
 
 static bool stockMode() { return tb_isConnected() && tb_isClaimed(); }
+
+static bool isSessionLevel(uint8_t level) {
+  return level == LEVEL_ASSOCIATE || level == LEVEL_PICK || level == LEVEL_PLACE;
+}
 
 static uint8_t flatCount() {
   uint8_t n = 0;
@@ -132,6 +120,8 @@ static bool claimCanStart() {
 
 // List geometry
 
+// Associate: header, current part name, then 2 rows of containers.
+// Pick / place: header, then 3 rows of part names.
 static uint8_t listTop() { return (menuLevel == LEVEL_ASSOCIATE) ? 2 : 1; }
 static uint8_t listRows() { return (menuLevel == LEVEL_ASSOCIATE) ? 2 : 3; }
 
@@ -152,6 +142,7 @@ static uint8_t listLength() {
   case LEVEL_ASSOCIATE:
     return session_unassignedCount();
   case LEVEL_PICK:
+  case LEVEL_PLACE:
     return session_itemCount();
   default:
     return 0;
@@ -303,11 +294,17 @@ static void headerText(char *out, size_t n) {
              iic_isPSAAvailable(selectedPSA) ? "ON" : "--");
     break;
   case LEVEL_ASSOCIATE:
-    snprintf(out, n, "Link container to:");
+    snprintf(out, n, "Link container as:");
     break;
   case LEVEL_PICK: {
+    // Quantity follows the part name under the cursor
     const SessionItem *it = session_getItem(cursorIdx);
-    snprintf(out, n, "Pick %u then press", it ? (unsigned)it->quantity : 0u);
+    snprintf(out, n, "Pick %u then OK", it ? (unsigned)it->quantity : 0u);
+    break;
+  }
+  case LEVEL_PLACE: {
+    const SessionItem *it = session_getItem(cursorIdx);
+    snprintf(out, n, "Place %u then OK", it ? (unsigned)it->quantity : 0u);
     break;
   }
   }
@@ -396,7 +393,8 @@ static void itemText(uint8_t idx, char *out, size_t n) {
       containerText(d, t, out, n);
     break;
   }
-  case LEVEL_PICK: {
+  case LEVEL_PICK:
+  case LEVEL_PLACE: {
     const SessionItem *it = session_getItem(idx);
     if (it)
       snprintf(out, n, "%c%s", it->done ? '+' : ' ', it->itemCode);
@@ -482,7 +480,8 @@ static void updateFocus() {
       ta = iic_getTinyAddr(d, t);
     }
     break;
-  case LEVEL_PICK: {
+  case LEVEL_PICK:
+  case LEVEL_PLACE: {
     const SessionItem *it = session_getItem(cursorIdx);
     if (it)
       iic_findTiny(it->udid, da, ta);
@@ -494,16 +493,30 @@ static void updateFocus() {
   setFocus(da, ta);
 }
 
-// RPC initiated sessions (associate and pick)
+// RPC initiated sessions (associate, pick and place)
+
+static uint8_t levelForSession(SessionType st) {
+  switch (st) {
+  case SESSION_ASSOCIATE:
+    return LEVEL_ASSOCIATE;
+  case SESSION_PICK:
+    return LEVEL_PICK;
+  default:
+    return LEVEL_PLACE;
+  }
+}
 
 static void syncSession() {
   SessionType st = session_type();
-  bool inSession = (menuLevel == LEVEL_ASSOCIATE || menuLevel == LEVEL_PICK);
+  bool inSession = isSessionLevel(menuLevel);
 
   if (st != SESSION_NONE && !inSession) {
     prevLevel = menuLevel;
     prevCursor = cursorIdx;
-    gotoLevel(st == SESSION_ASSOCIATE ? LEVEL_ASSOCIATE : LEVEL_PICK, 0);
+    // The RPC handler reset every LED to red, so forget the old focus
+    focusDrawer = 0xFF;
+    focusTiny = 0xFF;
+    gotoLevel(levelForSession(st), 0);
   } else if (st == SESSION_NONE && inSession) {
     gotoLevel(prevLevel, prevCursor);
   }
@@ -542,6 +555,8 @@ static void goBack() {
     break;
   case LEVEL_ASSOCIATE:
   case LEVEL_PICK:
+  case LEVEL_PLACE:
+    // Long hold: send what was confirmed so far and return to the previous mode
     finishSession();
     break;
   default:
@@ -628,7 +643,21 @@ static void executePsaCommand() {
   }
 }
 
+// After confirming a part in pick / place, jump the cursor to the next unconfirmed one
+static void advanceToPending() {
+  uint8_t count = session_itemCount();
+  for (uint8_t i = 1; i <= count; i++) {
+    uint8_t idx = (cursorIdx + i) % count;
+    const SessionItem *it = session_getItem(idx);
+    if (it && !it->done) {
+      cursorIdx = idx;
+      return;
+    }
+  }
+}
+
 static void executeSession() {
+  // associate -> addToAssociatedList, pick -> addToPickedList, place -> addToPlacedList
   if (!session_confirm(cursorIdx)) {
     showFeedback("Cannot confirm");
     return;
@@ -637,7 +666,10 @@ static void executeSession() {
     finishSession();
     return;
   }
+  if (menuLevel != LEVEL_ASSOCIATE)
+    advanceToPending();
   clampCursor();
+  marqueeReset();
   needsRedraw = true;
 }
 
@@ -680,6 +712,7 @@ static void executeSelection() {
     break;
   case LEVEL_ASSOCIATE:
   case LEVEL_PICK:
+  case LEVEL_PLACE:
     executeSession();
     break;
   }
@@ -723,8 +756,7 @@ static void handleButton() {
   bool state = digitalRead(ENC_SW);
   uint32_t now = millis();
 
-  // Debounce: only consider a state change if it has been stable
-  // for at least DEBOUNCE_MS. Track the candidate separately.
+  // Debounce: a change only counts once the new state has been stable for DEBOUNCE_MS
   static bool candidateState = HIGH;
   static uint32_t candidateSince = 0;
   static bool initialized = false;
@@ -743,28 +775,20 @@ static void handleButton() {
     return; // wait to see if it stabilizes
   }
 
-  if (candidateState == lastBtnState) {
-    return; // no stable change yet
-  }
+  if (candidateState == lastBtnState)
+    return; // no change
 
-  // Stable change confirmed
-  if (now - candidateSince < DEBOUNCE_MS) {
+  if (now - candidateSince < DEBOUNCE_MS)
     return; // not yet debounced
-  }
 
   lastBtnState = candidateState;
 
   if (lastBtnState == LOW) {
-    // ---- PRESS ----
     btnPressTime = now;
     btnHoldFired = false;
   } else {
-    // ---- RELEASE ----
-    if (!btnHoldFired) {
-      // Short press -> execute
-      executeSelection();
-    }
-    // If hold was fired, release does nothing extra.
+    if (!btnHoldFired)
+      executeSelection(); // short press
     btnHoldFired = false;
   }
 }
@@ -792,7 +816,6 @@ void lcd_encoder_init() {
 
   delay(1);
   lastBtnState = digitalRead(ENC_SW);
-  lastBtnChange = millis();
   btnHoldFired = false;
   btnPressTime = 0;
 

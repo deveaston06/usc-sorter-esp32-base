@@ -36,6 +36,7 @@
 #define LEVEL_PSA_COMMANDS 5
 #define LEVEL_ASSOCIATE 6
 #define LEVEL_PICK 7
+#define LEVEL_PLACE 8
 
 // Drawer commands
 #define CMD_IDX_GREEN 0

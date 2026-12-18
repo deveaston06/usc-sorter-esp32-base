@@ -5,22 +5,31 @@ constexpr uint16_t TB_PORT = 1883U;
 
 constexpr char NVS_NAMESPACE[] = "tb_cfg";
 constexpr char NVS_TOKEN_KEY[] = "access_token";
+constexpr char NVS_EMAIL_KEY[] = "owner_email";
 
-constexpr uint16_t MAX_MESSAGE_SIZE = 2048U;
-constexpr uint8_t MAX_RPC_SUBSCRIPTIONS = 8U; // 7 methods + 1 headroom
-constexpr uint8_t MAX_RPC_RESPONSES = 128U; // JSON slots, 89 needed for 8x8 modules
+// Buffers
+constexpr uint16_t MAX_RX_SIZE = 4096U; // incoming: association attribute + pick/place lists
+constexpr uint16_t MAX_TX_SIZE = 2048U; // outgoing: telemetry + RPC results
+constexpr size_t MAX_LINKS = 24U;       // container <-> item links kept in RAM
+// Separators ({ [ ,) counted by the library per incoming message:
+// each link costs about 3, each pick/place entry about 4, plus headroom.
+constexpr size_t MAX_RESPONSE_FIELDS = 96U;
+constexpr size_t MAX_ATTRIBUTE_FIELDS = MAX_RESPONSE_FIELDS;
+constexpr uint8_t MAX_RPC_SUBSCRIPTIONS = 8U; // 5 methods + headroom
+constexpr uint8_t MAX_RPC_RESPONSES = 128U;
+constexpr size_t MAX_CONTAINERS_TELEMETRY = 64U;
+
 constexpr uint32_t RECONNECT_INTERVAL_MS = 10000;
+constexpr uint32_t ATTR_RETRY_INTERVAL_MS = 10000;
 constexpr uint32_t TELEMETRY_INTERVAL_MS = 10UL * 60UL * 1000UL; // 10 minutes
-constexpr size_t MAX_RESPONSE_FIELDS = 40U;   // 8 links * 3 + headroom for root/shared/email/deleted
+constexpr uint32_t CLAIM_RETRY_MS = 10000UL;
+constexpr uint32_t CLAIM_DURATION_MS = 300000UL; // 5 minutes
+constexpr char TB_CLAIM_TOPIC[] = "v1/devices/me/claim";
 
 constexpr size_t REQUESTED_ATTRIBUTES = 2U; // "association", "email"
-constexpr size_t MAX_ATTRIBUTE_FIELDS = 19U; // headroom for "deleted" + nested fields (inside each array element, each json object key counts too)
 constexpr uint64_t REQUEST_TIMEOUT_MICROSECONDS = 5000U * 1000U;
-constexpr std::array<const char *, REQUESTED_ATTRIBUTES> SHARED_ATTRIBUTES_LIST = {"association", "email"};
-
-constexpr char NVS_EMAIL_KEY[] = "owner_email";
-constexpr uint32_t CLAIM_RETRY_MS = 10000UL;
-constexpr uint8_t MAX_LINKS = 8;
+constexpr std::array<const char *, REQUESTED_ATTRIBUTES> SHARED_ATTRIBUTES_LIST = {"association",
+                                                                                   "email"};
 
 static WiFiClient wifiClient;
 static Arduino_MQTT_Client mqttClient(wifiClient);
@@ -31,9 +40,15 @@ static Attribute_Request<2U, MAX_ATTRIBUTE_FIELDS> attrRequest;
 static Shared_Attribute_Update<2U, MAX_ATTRIBUTE_FIELDS> sharedUpdate;
 static const std::array<IAPI_Implementation *, 4U> apis = {&rpc, &prov, &attrRequest,
                                                            &sharedUpdate};
-static ThingsBoardSized<MAX_RESPONSE_FIELDS> tb( mqttClient, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE, Default_Max_Stack_Size, apis);
+static ThingsBoardSized<MAX_RESPONSE_FIELDS> tb(mqttClient, MAX_RX_SIZE, MAX_TX_SIZE,
+                                                Default_Max_Stack_Size, apis);
 
-static bool subscribed = false;
+// RPC and shared attribute subscriptions are made once; the library resubscribes them on connect
+static bool rpcSubscribed = false;
+static bool attrSubscribed = false;
+static volatile bool attrRequested = false;
+static volatile uint32_t nextAttrRequestMs = 0;
+
 static bool modulesDirty = true;
 static uint32_t lastTelemetryMs = 0;
 static bool hasPublishedTelemetry = false;
@@ -45,9 +60,6 @@ static volatile bool provisionDone = false;
 static volatile bool provisionSuccess = false;
 static bool provisionRequestSent = false;
 static uint32_t provisionStartMs = 0;
-
-constexpr char TB_CLAIM_TOPIC[] = "v1/devices/me/claim";
-constexpr uint32_t CLAIM_DURATION_MS = 300000UL; // 5 minutes
 
 static char claimSecretKey[8];
 static ClaimState claimState = CLAIM_IDLE;
@@ -65,49 +77,8 @@ struct ModuleLink {
 static ModuleLink links[MAX_LINKS];
 static uint8_t linkCount = 0;
 
-static bool tinyExists(uint8_t drawerAddr, uint8_t tinyAddr) {
-    for (uint8_t d = 0; d < iic_getDrawerCount(); d++) {
-        if (iic_getDrawerAddr(d) != drawerAddr)
-        continue;
-        for (uint8_t t = 0; t < iic_getTinyCount(d); t++) {
-        if (iic_getTinyAddr(d, t) == tinyAddr)
-            return true;
-        }
-    }
-    return false;
-}
-
-
-// Params: {"drawer": 16, "tiny": 64, "color": "green"}
-static void processSetLed(const JsonVariantConst &data, JsonDocument &response) {
-    uint8_t drawer = data["drawer"] | 0;
-    uint8_t tiny = data["tiny"] | 0;
-    const char *color = data["color"] | "";
-
-    bool ok = false;
-    if (tinyExists(drawer, tiny)) {
-        if (strcmp(color, "green") == 0)
-        ok = iic_sendLedGreen(drawer, tiny);
-        else if (strcmp(color, "red") == 0)
-        ok = iic_sendLedRed(drawer, tiny);
-        else if (strcmp(color, "blue") == 0)
-        ok = iic_sendLedBlue(drawer, tiny);
-    }
-    response["ok"] = ok;
-}
-
-// No params, returns {"drawers": [{"addr": 16, "tinies": [64, 65]}]}
-static void processGetModules(const JsonVariantConst &data, JsonDocument &response) {
-    (void)data;
-    JsonArray drawers = response["drawers"].to<JsonArray>();
-    for (uint8_t d = 0; d < iic_getDrawerCount(); d++) {
-        JsonObject obj = drawers.createNestedObject();
-        obj["addr"] = iic_getDrawerAddr(d);
-        JsonArray tinies = obj["tinies"].to<JsonArray>();
-        for (uint8_t t = 0; t < iic_getTinyCount(d); t++)
-        tinies.add(iic_getTinyAddr(d, t));
-    }
-}
+// ---------------------------------------------------------------------------
+// Server-side RPC handlers
 
 static void respondOk(JsonDocument &response, const char *status) {
     response["ok"] = true;
@@ -119,7 +90,29 @@ static void respondError(JsonDocument &response, const char *error) {
     response["error"] = error;
 }
 
-// Params: {"targets": ["<udid hex>", ...]}
+// Accepts a number (16) or a string ("16", "0x10")
+static bool parseAddr(JsonVariantConst v, uint8_t &out) {
+    long val = -1;
+    if (v.is<const char *>()) {
+        const char *s = v.as<const char *>();
+        if (s == nullptr || s[0] == '\0')
+            return false;
+        char *end = nullptr;
+        val = strtol(s, &end, 0);
+        if (end == s || *end != '\0')
+            return false;
+    } else if (v.is<long>()) {
+        val = v.as<long>();
+    } else {
+        return false;
+    }
+    if (val < 0 || val > 255)
+        return false;
+    out = (uint8_t)val;
+    return true;
+}
+
+// Params: {"targets": ["<tiny udid>", ...]}  (everything is reset to red first, targets go green)
 static void processTestLeds(const JsonVariantConst &data, JsonDocument &response) {
     if (session_type() != SESSION_NONE) {
         respondError(response, "busy");
@@ -149,16 +142,56 @@ static void processTestLeds(const JsonVariantConst &data, JsonDocument &response
         respondError(response, "container_not_found");
 }
 
-// Params: {"item_codes": ["ITEM-001", "ITEM-002"]} (item_code is accepted too)
+// Params: {"drawer_addr": "<drawer address>"}
+// Marks every tiny in that drawer as PSA (persistent)
+static void processAllTinyPsa(const JsonVariantConst &data, JsonDocument &response) {
+    uint8_t addr;
+    if (!parseAddr(data["drawer_addr"], addr)) {
+        respondError(response, "bad_params");
+        return;
+    }
+
+    int8_t drawerIdx = -1;
+    for (uint8_t d = 0; d < iic_getDrawerCount(); d++) {
+        if (iic_getDrawerAddr(d) == addr) {
+            drawerIdx = (int8_t)d;
+            break;
+        }
+    }
+    if (drawerIdx < 0) {
+        respondError(response, "drawer_not_found");
+        return;
+    }
+
+    uint8_t added = 0;
+    bool allOk = true;
+    for (uint8_t t = 0; t < iic_getTinyCount(drawerIdx); t++) {
+        const uint8_t *udid = iic_getTinyUDID(drawerIdx, t);
+        if (!udid || iic_isPSAByUDID(udid))
+            continue;
+        if (iic_addPSA(drawerIdx, t))
+            added++;
+        else
+            allOk = false;
+    }
+
+    response["added"] = added;
+    if (allOk)
+        respondOk(response, "completed");
+    else
+        respondError(response, "psa_add_failed");
+}
+
+// Params: {"item_code": ["ITEM-001", "ITEM-002"]} ("item_codes" is accepted too)
 static void processAssociate(const JsonVariantConst &data, JsonDocument &response) {
     if (session_type() != SESSION_NONE) {
         respondError(response, "busy");
         return;
     }
 
-    JsonArrayConst codes = data["item_codes"].as<JsonArrayConst>();
+    JsonArrayConst codes = data["item_code"].as<JsonArrayConst>();
     if (codes.isNull())
-        codes = data["item_code"].as<JsonArrayConst>();
+        codes = data["item_codes"].as<JsonArrayConst>();
     size_t count = codes.size();
     if (codes.isNull() || count == 0 || count > SESSION_MAX_ITEMS) {
         respondError(response, "bad_params");
@@ -185,8 +218,10 @@ static void processAssociate(const JsonVariantConst &data, JsonDocument &respons
     respondOk(response, "started");
 }
 
-// Params: {"list": [{"item_code": "ITEM-001", "target": "<udid hex>", "quantity": 4}]}
-static void processPick(const JsonVariantConst &data, JsonDocument &response) {
+// Shared by pick and place
+// Params: {"stock_entry": "MAT-STE-...", "list": [{"item_code": "..", "target": "<udid>", "quantity": 4}]}
+static void startListSession(const JsonVariantConst &data, JsonDocument &response,
+                             SessionType wanted) {
     if (session_type() != SESSION_NONE) {
         respondError(response, "busy");
         return;
@@ -197,6 +232,7 @@ static void processPick(const JsonVariantConst &data, JsonDocument &response) {
         respondError(response, "bad_params");
         return;
     }
+    const char *stock = data["stock_entry"] | "";
 
     SessionItem items[SESSION_MAX_ITEMS];
     memset(items, 0, sizeof(items));
@@ -220,11 +256,24 @@ static void processPick(const JsonVariantConst &data, JsonDocument &response) {
     }
 
     iic_setAllRed();
-    session_beginPick(items, n);
-    respondOk(response, "started");
+    bool ok = (wanted == SESSION_PICK) ? session_beginPick(items, n, stock)
+                                       : session_beginPlace(items, n, stock);
+    if (ok)
+        respondOk(response, "started");
+    else
+        respondError(response, "busy");
 }
 
-// Shared attributes: owner, claim state and container to item links
+static void processPick(const JsonVariantConst &data, JsonDocument &response) {
+    startListSession(data, response, SESSION_PICK);
+}
+
+static void processPlace(const JsonVariantConst &data, JsonDocument &response) {
+    startListSession(data, response, SESSION_PLACE);
+}
+
+// ---------------------------------------------------------------------------
+// Shared attributes: owner and container to item links
 
 static void loadOwnerFromNvs() {
     prefs.begin(NVS_NAMESPACE, true);
@@ -281,33 +330,36 @@ static void processSharedAttributes(const JsonObjectConst &data) {
     if (data.containsKey("association"))
         loadModules(data["association"].as<JsonArrayConst>());
 
-    if (data.containsKey("email")) {
+    if (data.containsKey("email"))
         setOwner(data["email"] | "");
-    }
 
     if (data["deleted"].is<JsonArrayConst>()) {
-        JsonArrayConst deleted = data["deleted"].as<JsonArrayConst>();
-
-        for (JsonVariantConst key : deleted) {
+        for (JsonVariantConst key : data["deleted"].as<JsonArrayConst>()) {
             const char *deletedKey = key.as<const char *>();
-
-            if (deletedKey == nullptr) {
+            if (deletedKey == nullptr)
                 continue;
-            }
-
             if (strcmp(deletedKey, "email") == 0) {
                 clearOwner();
                 claimState = CLAIM_IDLE;
                 claimSecretKey[0] = '\0';
             }
+            if (strcmp(deletedKey, "association") == 0)
+                linkCount = 0;
         }
     }
 }
 
-static void requestTimedOut() { Serial.println("Shared attribute request timed out"); }
+static void requestTimedOut() {
+    Serial.println("Shared attribute request timed out");
+    attrRequested = false;
+    nextAttrRequestMs = millis() + ATTR_RETRY_INTERVAL_MS;
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry
 
 static bool publishModules() {
-    char buf[512];
+    static char buf[MAX_CONTAINERS_TELEMETRY * UDID_HEX_SIZE];
     size_t pos = 0;
     buf[0] = '\0';
 
@@ -316,28 +368,32 @@ static bool publishModules() {
         uint8_t tinyCount = iic_getTinyCount(d);
         for (uint8_t t = 0; t < tinyCount; t++) {
             const uint8_t *udid = iic_getTinyUDID(d, t);
-            if (udid != nullptr) {
-                char hex[UDID_HEX_SIZE];
-                iic_udidToHex(udid, hex);
+            if (udid == nullptr)
+                continue;
+            char hex[UDID_HEX_SIZE];
+            iic_udidToHex(udid, hex);
 
-                if (pos > 0 && pos + 1 < sizeof(buf)) {
-                    buf[pos++] = ',';
-                    buf[pos] = '\0';
-                }
-                int written = snprintf(buf + pos, sizeof(buf) - pos, "%s", hex);
-                if (written < 0 || pos + (size_t)written >= sizeof(buf)) {
+            if (pos > 0) {
+                if (pos + 1 >= sizeof(buf))
                     return false;
-                }
-                pos += (size_t)written;
+                buf[pos++] = ',';
+                buf[pos] = '\0';
             }
+            int written = snprintf(buf + pos, sizeof(buf) - pos, "%s", hex);
+            if (written < 0 || pos + (size_t)written >= sizeof(buf))
+                return false;
+            pos += (size_t)written;
         }
     }
 
     return tb.sendTelemetryData("containers", buf);
 }
 
+// ---------------------------------------------------------------------------
+// Provisioning
+
 static String loadTokenFromNvs() {
-    prefs.begin(NVS_NAMESPACE, true); // read-only
+    prefs.begin(NVS_NAMESPACE, true);
     String token = prefs.getString(NVS_TOKEN_KEY, "");
     prefs.end();
     token.trim();
@@ -345,7 +401,7 @@ static String loadTokenFromNvs() {
 }
 
 static bool saveTokenToNvs(const String &token) {
-    prefs.begin(NVS_NAMESPACE, false); // read-write
+    prefs.begin(NVS_NAMESPACE, false);
     size_t written = prefs.putString(NVS_TOKEN_KEY, token);
     prefs.end();
     return written > 0;
@@ -411,6 +467,9 @@ static void runProvisioning() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Claiming
+
 static void generateClaimSecret(char *outBuf, size_t bufLen) {
     uint32_t code = esp_random() % 1000000UL;
     snprintf(outBuf, bufLen, "%06lu", (unsigned long)code);
@@ -445,16 +504,18 @@ static void tickClaim() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Public API
+
 void tb_init() {
     uint32_t suffix = (uint32_t)(ESP.getEfuseMac() >> 24) & 0xFFFFFF;
     snprintf(deviceName, sizeof(deviceName), "USC-RACK-%06lX", (unsigned long)suffix);
     accessToken = loadTokenFromNvs();
     loadOwnerFromNvs();
-    if (accessToken.isEmpty()) {
+    if (accessToken.isEmpty())
         Serial.println("No token in NVS; will provision once Wi-Fi is connected.");
-    } else {
+    else
         Serial.println("Loaded existing ThingsBoard access token from NVS.");
-    }
 }
 
 void tb_notifyModulesChanged() { modulesDirty = true; }
@@ -496,26 +557,28 @@ const char *tb_getItemForUdid(const uint8_t *udid) {
     return nullptr;
 }
 
-// Device initiated RPC: {"method": "picked", "params": {"list": [{"item_code", "target"}]}}
+// Device initiated RPC:
+// {"method": "picked", "params": {"stock_entry": "...", "list": [{"item_code", "target"}]}}
 bool tb_sendResult(const char *method, const char *const *itemCodes,
-                   const char *const *targets, uint8_t count,
-                   const char *stockEntry) {
+                   const char *const *targets, uint8_t count, const char *stockEntry) {
     if (!tb.connected())
         return false;
 
-    DynamicJsonDocument doc(MAX_MESSAGE_SIZE);
+    DynamicJsonDocument doc(MAX_TX_SIZE);
     doc["method"] = method;
     JsonObject params = doc.createNestedObject("params");
     if (stockEntry && stockEntry[0] != '\0')
         params["stock_entry"] = stockEntry;
-    JsonArray list = params.createNestedArray("list");
+    JsonArray list = params.createNestedArray("list"); // stays [] when count == 0
     for (uint8_t i = 0; i < count; i++) {
         JsonObject e = list.createNestedObject();
         e["item_code"] = itemCodes[i];
         e["target"] = targets[i];
     }
+    if (doc.overflowed())
+        return false;
 
-    static char payload[MAX_MESSAGE_SIZE];
+    static char payload[MAX_TX_SIZE];
     size_t len = serializeJson(doc, payload, sizeof(payload));
     if (len == 0 || len >= sizeof(payload))
         return false;
@@ -529,7 +592,7 @@ void tb_update() {
     tickClaim();
 
     if (!wifi_isConnected()) {
-        subscribed = false;
+        attrRequested = false;
         provisionRequestSent = false;
         return;
     }
@@ -540,7 +603,7 @@ void tb_update() {
     }
 
     if (!tb.connected()) {
-        subscribed = false;
+        attrRequested = false; // the request is repeated on every new connection
         if ((int32_t)(millis() - nextAttemptMs) < 0)
             return;
         nextAttemptMs = millis() + RECONNECT_INTERVAL_MS;
@@ -550,21 +613,25 @@ void tb_update() {
             return;
         }
         modulesDirty = true;
+        nextAttrRequestMs = millis();
     }
 
-    if (!subscribed) {
+    if (!rpcSubscribed) {
         static const std::array<RPC_Callback, 5U> callbacks = {
-            RPC_Callback{"setLed", processSetLed},
-            RPC_Callback{"getModules", processGetModules},
             RPC_Callback{"testleds", processTestLeds},
+            RPC_Callback{"alltinypsa", processAllTinyPsa},
             RPC_Callback{"associate", processAssociate},
-            RPC_Callback{"pick", processPick}};
+            RPC_Callback{"pick", processPick},
+            RPC_Callback{"place", processPlace}};
         if (!rpc.RPC_Subscribe(callbacks.cbegin(), callbacks.cend())) {
             Serial.println("RPC subscribe failed");
             tb.disconnect();
             return;
         }
+        rpcSubscribed = true;
+    }
 
+    if (!attrSubscribed) {
         static const Shared_Attribute_Callback<MAX_ATTRIBUTE_FIELDS> attributesCallback(
             &processSharedAttributes, SHARED_ATTRIBUTES_LIST.cbegin(),
             SHARED_ATTRIBUTES_LIST.cend());
@@ -573,19 +640,23 @@ void tb_update() {
             tb.disconnect();
             return;
         }
+        attrSubscribed = true;
+    }
 
+    if (!attrRequested && (int32_t)(millis() - nextAttrRequestMs) >= 0) {
         static const Attribute_Request_Callback<MAX_ATTRIBUTE_FIELDS> requestCallback(
             &processSharedAttributes, REQUEST_TIMEOUT_MICROSECONDS, &requestTimedOut,
             SHARED_ATTRIBUTES_LIST);
-        if (!attrRequest.Shared_Attributes_Request(requestCallback))
+        if (attrRequest.Shared_Attributes_Request(requestCallback)) {
+            attrRequested = true;
+        } else {
             Serial.println("Attribute request failed");
-
-        subscribed = true;
+            nextAttrRequestMs = millis() + ATTR_RETRY_INTERVAL_MS;
+        }
     }
 
     uint32_t now = millis();
-    bool telemetryDue = modulesDirty ||
-                        !hasPublishedTelemetry ||
+    bool telemetryDue = modulesDirty || !hasPublishedTelemetry ||
                         (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS);
 
     if (telemetryDue && publishModules()) {

@@ -5,6 +5,7 @@
 static SessionType type = SESSION_NONE;
 static SessionItem items[SESSION_MAX_ITEMS];
 static uint8_t itemCount = 0;
+static char stockEntry[STOCK_ENTRY_LEN] = "";
 
 SessionType session_type() { return type; }
 
@@ -14,19 +15,31 @@ bool session_beginAssociate(const char codes[][ITEM_CODE_LEN], uint8_t count) {
   memset(items, 0, sizeof(items));
   for (uint8_t i = 0; i < count; i++)
     snprintf(items[i].itemCode, ITEM_CODE_LEN, "%s", codes[i]);
+  stockEntry[0] = '\0';
   itemCount = count;
   type = SESSION_ASSOCIATE;
   return true;
 }
 
-bool session_beginPick(const SessionItem *src, uint8_t count) {
+static bool beginList(SessionType t, const SessionItem *src, uint8_t count, const char *stock) {
   if (type != SESSION_NONE || count == 0 || count > SESSION_MAX_ITEMS)
     return false;
   memset(items, 0, sizeof(items));
   memcpy(items, src, count * sizeof(SessionItem));
+  for (uint8_t i = 0; i < count; i++)
+    items[i].done = false;
+  snprintf(stockEntry, sizeof(stockEntry), "%s", stock ? stock : "");
   itemCount = count;
-  type = SESSION_PICK;
+  type = t;
   return true;
+}
+
+bool session_beginPick(const SessionItem *src, uint8_t count, const char *stock) {
+  return beginList(SESSION_PICK, src, count, stock);
+}
+
+bool session_beginPlace(const SessionItem *src, uint8_t count, const char *stock) {
+  return beginList(SESSION_PLACE, src, count, stock);
 }
 
 uint8_t session_itemCount() { return itemCount; }
@@ -42,6 +55,8 @@ const char *session_currentItem() {
   }
   return "";
 }
+
+const char *session_stockEntry() { return stockEntry; }
 
 // A container can be linked if no item is attached to it and it was not used in this session
 static bool eligible(const uint8_t *udid) {
@@ -81,26 +96,46 @@ bool session_unassignedAt(uint8_t idx, uint8_t &drawerIdx, uint8_t &tinyIdx) {
   return false;
 }
 
-bool session_confirm(uint8_t cursor) {
-  if (type == SESSION_ASSOCIATE) {
-    uint8_t di, ti;
-    if (!session_unassignedAt(cursor, di, ti))
-      return false;
-    for (uint8_t i = 0; i < itemCount; i++) {
-      if (!items[i].done) {
-        memcpy(items[i].udid, iic_getTinyUDID(di, ti), SESSION_UDID_SIZE);
-        items[i].done = true;
-        return true;
-      }
-    }
+bool session_addToAssociatedList(uint8_t cursor) {
+  if (type != SESSION_ASSOCIATE)
     return false;
-  }
-
-  if (type == SESSION_PICK && cursor < itemCount) {
-    items[cursor].done = true;
-    return true;
+  uint8_t di, ti;
+  if (!session_unassignedAt(cursor, di, ti))
+    return false;
+  const uint8_t *udid = iic_getTinyUDID(di, ti);
+  if (!udid)
+    return false;
+  for (uint8_t i = 0; i < itemCount; i++) {
+    if (!items[i].done) {
+      memcpy(items[i].udid, udid, SESSION_UDID_SIZE);
+      items[i].done = true;
+      return true;
+    }
   }
   return false;
+}
+
+static bool markDone(SessionType expected, uint8_t cursor) {
+  if (type != expected || cursor >= itemCount)
+    return false;
+  items[cursor].done = true;
+  return true;
+}
+
+bool session_addToPickedList(uint8_t cursor) { return markDone(SESSION_PICK, cursor); }
+bool session_addToPlacedList(uint8_t cursor) { return markDone(SESSION_PLACE, cursor); }
+
+bool session_confirm(uint8_t cursor) {
+  switch (type) {
+  case SESSION_ASSOCIATE:
+    return session_addToAssociatedList(cursor);
+  case SESSION_PICK:
+    return session_addToPickedList(cursor);
+  case SESSION_PLACE:
+    return session_addToPlacedList(cursor);
+  default:
+    return false;
+  }
 }
 
 bool session_isComplete() {
@@ -122,6 +157,7 @@ bool session_finish() {
   char hex[SESSION_MAX_ITEMS][UDID_HEX_SIZE];
   uint8_t n = 0;
 
+  // Only confirmed items are listed; an empty list is valid (nothing done)
   for (uint8_t i = 0; i < itemCount; i++) {
     if (!items[i].done)
       continue;
@@ -131,11 +167,21 @@ bool session_finish() {
     n++;
   }
 
-  const char *method = (type == SESSION_ASSOCIATE) ? "associated" : "picked";
-  if (!tb_sendResult(method, codes, targets, n))
+  const char *method = "associated";
+  const char *stock = nullptr;
+  if (type == SESSION_PICK) {
+    method = "picked";
+    stock = stockEntry;
+  } else if (type == SESSION_PLACE) {
+    method = "placed";
+    stock = stockEntry;
+  }
+
+  if (!tb_sendResult(method, codes, targets, n, stock))
     return false;
 
   type = SESSION_NONE;
   itemCount = 0;
+  stockEntry[0] = '\0';
   return true;
 }
