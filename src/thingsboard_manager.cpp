@@ -349,6 +349,18 @@ static void processSharedAttributes(const JsonObjectConst &data) {
     }
 }
 
+static void processSharedRequest(const JsonObjectConst &data) {
+    processSharedAttributes(data);
+
+    if (!data.containsKey("email")) {
+        clearOwner();
+        claimState = CLAIM_IDLE;
+        claimSecretKey[0] = '\0';
+    }
+    if (!data.containsKey("association"))
+        linkCount = 0;   // optional, same reasoning for the links
+}
+
 static void requestTimedOut() {
     Serial.println("Shared attribute request timed out");
     attrRequested = false;
@@ -645,7 +657,7 @@ void tb_update() {
 
     if (!attrRequested && (int32_t)(millis() - nextAttrRequestMs) >= 0) {
         static const Attribute_Request_Callback<MAX_ATTRIBUTE_FIELDS> requestCallback(
-            &processSharedAttributes, REQUEST_TIMEOUT_MICROSECONDS, &requestTimedOut,
+            &processSharedRequest, REQUEST_TIMEOUT_MICROSECONDS, &requestTimedOut,
             SHARED_ATTRIBUTES_LIST);
         if (attrRequest.Shared_Attributes_Request(requestCallback)) {
             attrRequested = true;

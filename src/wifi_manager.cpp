@@ -22,6 +22,7 @@ static void onWiFiEvent(arduino_event_t *event) {
     case ARDUINO_EVENT_PROV_START:
         provActive = true;
         Serial.println("Provisioning started");
+        WiFiProv.printQR(serviceName, PROV_POP, "ble");
         break;
     case ARDUINO_EVENT_PROV_CRED_RECV:
         Serial.print("Credentials received for SSID: ");
@@ -56,14 +57,28 @@ void wifi_init(bool forceReprovision) {
     uint32_t suffix = (uint32_t)(ESP.getEfuseMac() >> 24) & 0xFFFFFF;
     snprintf(serviceName, sizeof(serviceName), "%s%06lX", SERVICE_NAME_PREFIX, (unsigned long)suffix);
 
-    WiFi.onEvent(onWiFiEvent);
-    WiFi.begin(); // no SSID, uses saved credentials if any 
-    WiFiProv.beginProvision(PROV_SCHEME_BLE, PROV_SCHEME_HANDLER, PROV_SECURITY, PROV_POP,
-        serviceName, nullptr, nullptr, forceReprovision);
+    // Flag set by the menu; cleared before use so a crash can't cause a reprovision loop
+    Preferences p;
+    p.begin(WIFI_NVS_NS, false);
+    bool forced = forceReprovision || p.getBool(WIFI_FORCE_KEY, false);
+    p.remove(WIFI_FORCE_KEY);
+    p.end();
 
-    WiFiProv.printQR(serviceName, PROV_POP, "ble");
+    WiFi.onEvent(onWiFiEvent);
+    WiFiProv.beginProvision(PROV_SCHEME_BLE, PROV_SCHEME_HANDLER, PROV_SECURITY, PROV_POP,
+        serviceName, nullptr, nullptr, forced);
 }
 
+void wifi_requestReprovision() {
+    Preferences p;
+    p.begin(WIFI_NVS_NS, false);
+    p.putBool(WIFI_FORCE_KEY, true);
+    p.end();
+    delay(100);
+    ESP.restart();
+}
+
+const char *wifi_getPop() { return PROV_POP; }
 bool wifi_isConnected() { return staConnected; }
 bool wifi_isProvisioning() { return provActive; }
 const char *wifi_getServiceName() { return serviceName; }

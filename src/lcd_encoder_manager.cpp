@@ -12,6 +12,10 @@ static const char *PSA_COMMANDS[] = {"Green LED On", "Red LED On", "Remove PSA",
 #define NUM_COMMANDS (sizeof(COMMANDS) / sizeof(COMMANDS[0]))
 #define NUM_PSA_COMMANDS (sizeof(PSA_COMMANDS) / sizeof(PSA_COMMANDS[0]))
 
+#define WIFI_CONFIRM_MS 5000
+
+static uint32_t wifiConfirmUntil = 0;
+
 static LiquidCrystal lcd(LCD_RS, LCD_EN, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
 
 static uint8_t charCursor[8] = {0x10, 0x18, 0x1C, 0x1E, 0x1C, 0x18, 0x10, 0x00};
@@ -117,6 +121,13 @@ static bool claimCanStart() {
   return !tb_isClaimed() && tb_getClaimState() == CLAIM_IDLE && tb_isProvisioned() &&
          tb_isConnected();
 }
+
+static bool wifiConfirmActive() {
+  return wifiConfirmUntil != 0 && (int32_t)(wifiConfirmUntil - millis()) > 0;
+}
+
+// Top level while BLE provisioning is running: the screen is taken over by the pairing info
+static bool provScreenActive() { return menuLevel == LEVEL_TOP && wifi_isProvisioning(); }
 
 // List geometry
 
@@ -328,6 +339,10 @@ static void drawHeader() {
 }
 
 static void claimRowText(char *out, size_t n) {
+  if (!wifi_isConnected()) {
+    snprintf(out, n, "%s", wifiConfirmActive() ? "Press again: reset WiFi" : "Connect WiFi");
+    return;
+  }
   if (tb_isClaimed()) {
     snprintf(out, n, "Claimed by %s", tb_getOwnerEmail());
     return;
@@ -337,12 +352,13 @@ static void claimRowText(char *out, size_t n) {
     snprintf(out, n, "Secret: %s", tb_getClaimSecret());
     return;
   case CLAIM_EXPIRED:
-    snprintf(out, n, "Expired, retry %us", (unsigned)tb_getClaimRetrySeconds());
+    snprintf(out, n, "Claim Timed out, Retry in %us", (unsigned)tb_getClaimRetrySeconds());
     return;
   default:
     break;
   }
-  snprintf(out, n, "%s", claimCanStart() ? "Claim Device" : "Can't claim now");
+  // Wi-Fi is up and the device is registered, so only the Thingsboard link is missing
+  snprintf(out, n, "%s", claimCanStart() ? "Claim Device" : "Connecting...");
 }
 
 static void itemText(uint8_t idx, char *out, size_t n) {
@@ -434,7 +450,30 @@ static void drawList() {
     lcd.write((uint8_t)' ');
 }
 
+static void drawProvisionScreen() {
+  char buf[TEXT_LEN];
+
+  lcd.setCursor(0, 0);
+  printPadded("Use ESP BLE Prov app", LCD_COLS);   // exactly 20 characters
+
+  snprintf(buf, sizeof(buf), "Name: %s", wifi_getServiceName());
+  lcd.setCursor(0, 1);
+  printPadded(buf, LCD_COLS);
+
+  snprintf(buf, sizeof(buf), "PIN: %s", wifi_getPop());
+  lcd.setCursor(0, 2);
+  printPadded(buf, LCD_COLS);
+
+  lcd.setCursor(0, 3);
+  printPadded("", LCD_COLS);                        // clears the old list row
+}
+
 static void redraw() {
+  if (provScreenActive()) {
+    drawProvisionScreen();
+    needsRedraw = false;
+    return;
+  }
   drawHeader();
   if (menuLevel == LEVEL_ASSOCIATE) {
     lcd.setCursor(0, 1);
@@ -577,8 +616,18 @@ static void executeTop() {
     gotoLevel(LEVEL_PSA_LIST, 0);
     break;
   case 2:
-    if (claimCanStart())
+    if (!wifi_isConnected()) {
+      if (wifiConfirmActive()) {
+        showFeedback("Restarting...");
+        redraw();               // show it before the reboot
+        wifi_requestReprovision();
+      } else {
+        wifiConfirmUntil = millis() + WIFI_CONFIRM_MS;
+        needsRedraw = true;
+      }
+    } else if (claimCanStart()) {
       showFeedback(tb_startClaim() ? "Claim started" : "Claim failed");
+    }
     break;
   }
 }
@@ -674,6 +723,8 @@ static void executeSession() {
 }
 
 static void executeSelection() {
+  if (provScreenActive())
+    return;
   if (listLength() == 0)
     return;
 
