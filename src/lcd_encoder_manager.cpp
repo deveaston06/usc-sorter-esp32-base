@@ -55,6 +55,7 @@ struct Marquee {
 };
 static Marquee mqHeader = {0, 0, 0};
 static Marquee mqRow = {0, 0, 0};
+static Marquee mqPart = {0, 0, 0};
 
 static void IRAM_ATTR onEncoderClk() {
   uint32_t now = micros();
@@ -185,7 +186,8 @@ static void clampCursor() {
 static void marqueeReset() {
   mqHeader.offset = 0;
   mqRow.offset = 0;
-  mqHeader.lastMs = mqRow.lastMs = millis();
+  mqPart.offset = 0;
+  mqHeader.lastMs = mqRow.lastMs = mqPart.lastMs = millis();
 }
 
 static uint8_t windowOffset(Marquee &m, size_t len, uint8_t width) {
@@ -476,8 +478,12 @@ static void redraw() {
   }
   drawHeader();
   if (menuLevel == LEVEL_ASSOCIATE) {
+    const char *part = session_currentItem();
+    uint8_t offset = windowOffset(mqPart, strlen(part), LCD_COLS);
     lcd.setCursor(0, 1);
-    printPadded(session_currentItem(), LCD_COLS);
+    printPadded(part, LCD_COLS, offset);
+  } else {
+    mqPart.maxOffset = 0;   // stops stale ticks outside associate
   }
   drawList();
   needsRedraw = false;
@@ -572,6 +578,31 @@ static void finishSession() {
   showFeedback("Result sent");
 }
 
+static void cancelSession() {
+  if (session_type() == SESSION_NONE)
+    return;
+  if (!session_finish()) {          // nothing confirmed, so this sends an empty list
+    showFeedback("Send failed, retry");
+    return;
+  }
+  gotoLevel(prevLevel, prevCursor);
+  showFeedback("Session cancelled");
+}
+
+// Long hold in a session: undo the newest confirm, or cancel when nothing is left
+static void undoOrCancel() {
+  int8_t idx = session_undo();
+  if (idx < 0) {
+    cancelSession();
+    return;
+  }
+  if (menuLevel != LEVEL_ASSOCIATE)
+    cursorIdx = idx;                // jump back to the part that was undone
+  clampCursor();
+  marqueeReset();
+  showFeedback("Undone");
+}
+
 // Input actions
 
 static void goBack() {
@@ -595,8 +626,7 @@ static void goBack() {
   case LEVEL_ASSOCIATE:
   case LEVEL_PICK:
   case LEVEL_PLACE:
-    // Long hold: send what was confirmed so far and return to the previous mode
-    finishSession();
+    undoOrCancel();
     break;
   default:
     break;
@@ -895,6 +925,8 @@ void encoder_update() {
   if (marqueeTick(mqHeader))
     needsRedraw = true;
   if (marqueeTick(mqRow))
+    needsRedraw = true;
+  if (marqueeTick(mqPart))
     needsRedraw = true;
 
   if (needsRedraw) {

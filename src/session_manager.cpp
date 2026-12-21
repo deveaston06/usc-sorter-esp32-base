@@ -7,9 +7,13 @@ static SessionItem items[SESSION_MAX_ITEMS];
 static uint8_t itemCount = 0;
 static char stockEntry[STOCK_ENTRY_LEN] = "";
 
+static uint8_t order[SESSION_MAX_ITEMS];
+static uint8_t orderCount = 0;
+
 SessionType session_type() { return type; }
 
 bool session_beginAssociate(const char codes[][ITEM_CODE_LEN], uint8_t count) {
+  orderCount = 0;
   if (type != SESSION_NONE || count == 0 || count > SESSION_MAX_ITEMS)
     return false;
   memset(items, 0, sizeof(items));
@@ -22,6 +26,7 @@ bool session_beginAssociate(const char codes[][ITEM_CODE_LEN], uint8_t count) {
 }
 
 static bool beginList(SessionType t, const SessionItem *src, uint8_t count, const char *stock) {
+  orderCount = 0;
   if (type != SESSION_NONE || count == 0 || count > SESSION_MAX_ITEMS)
     return false;
   memset(items, 0, sizeof(items));
@@ -109,6 +114,7 @@ bool session_addToAssociatedList(uint8_t cursor) {
     if (!items[i].done) {
       memcpy(items[i].udid, udid, SESSION_UDID_SIZE);
       items[i].done = true;
+      order[orderCount++] = i;
       return true;
     }
   }
@@ -116,9 +122,10 @@ bool session_addToAssociatedList(uint8_t cursor) {
 }
 
 static bool markDone(SessionType expected, uint8_t cursor) {
-  if (type != expected || cursor >= itemCount)
+  if (type != expected || cursor >= itemCount || items[cursor].done)
     return false;
   items[cursor].done = true;
+  order[orderCount++] = cursor;
   return true;
 }
 
@@ -182,6 +189,19 @@ bool session_finish() {
 
   type = SESSION_NONE;
   itemCount = 0;
+  orderCount = 0;
   stockEntry[0] = '\0';
   return true;
+}
+
+uint8_t session_confirmedCount() { return orderCount; }
+
+int8_t session_undo() {
+  if (type == SESSION_NONE || orderCount == 0)
+    return -1;
+  uint8_t idx = order[--orderCount];
+  items[idx].done = false;
+  if (type == SESSION_ASSOCIATE)
+    memset(items[idx].udid, 0, SESSION_UDID_SIZE); // container becomes unassigned again
+  return (int8_t)idx;
 }

@@ -22,7 +22,7 @@
 #define ENC_SW 17
 
 #define DEBOUNCE_MS 50
-#define HOLD_MS 1000
+#define HOLD_MS 700
 
 #define ENC_DEBOUNCE_US 1000
 #define VISIBLE_ROWS 3

@@ -4,7 +4,7 @@
 #include <Arduino.h>
 
 #define SESSION_MAX_ITEMS 8
-#define ITEM_CODE_LEN 24
+#define ITEM_CODE_LEN 48
 #define SESSION_UDID_SIZE 9
 #define STOCK_ENTRY_LEN 32
 
@@ -39,5 +39,8 @@ bool session_addToPlacedList(uint8_t cursor);     // cursor = index in item list
 bool session_confirm(uint8_t cursor); // dispatches to the three functions above
 bool session_isComplete();
 bool session_finish(); // sends associated / picked / placed, false keeps the session open
+
+uint8_t session_confirmedCount();
+int8_t session_undo();
 
 #endif

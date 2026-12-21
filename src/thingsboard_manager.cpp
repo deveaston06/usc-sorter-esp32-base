@@ -298,6 +298,7 @@ static void setOwner(const char *email) {
     prefs.begin(NVS_NAMESPACE, false);
     prefs.putString(NVS_EMAIL_KEY, ownerEmail);
     prefs.end();
+    modulesDirty = true;
 }
 
 static void clearOwner() {
