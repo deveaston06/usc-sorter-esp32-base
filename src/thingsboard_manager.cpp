@@ -275,30 +275,19 @@ static void processPlace(const JsonVariantConst &data, JsonDocument &response) {
 // ---------------------------------------------------------------------------
 // Shared attributes: owner and container to item links
 
+static bool isUnclaimedEmail(const char *email) {
+    return !email || email[0] == '\0' || strcasecmp(email, "n/a") == 0;
+}
+
 static void loadOwnerFromNvs() {
     prefs.begin(NVS_NAMESPACE, true);
     String email = prefs.getString(NVS_EMAIL_KEY, "");
     prefs.end();
     email.trim();
-    if (email.length() > 0) {
+    if (!isUnclaimedEmail(email.c_str())) {
         snprintf(ownerEmail, sizeof(ownerEmail), "%s", email.c_str());
         claimed = true;
     }
-}
-
-static void setOwner(const char *email) {
-    if (!email || email[0] == '\0')
-        return;
-    claimState = CLAIM_IDLE;
-    claimSecretKey[0] = '\0';
-    if (claimed && strcmp(ownerEmail, email) == 0)
-        return;
-    snprintf(ownerEmail, sizeof(ownerEmail), "%s", email);
-    claimed = true;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString(NVS_EMAIL_KEY, ownerEmail);
-    prefs.end();
-    modulesDirty = true;
 }
 
 static void clearOwner() {
@@ -309,6 +298,28 @@ static void clearOwner() {
     prefs.begin(NVS_NAMESPACE, false);
     prefs.remove(NVS_EMAIL_KEY);
     prefs.end();
+}
+
+static void setOwner(const char *email) {
+    if (!email)
+        return;
+    claimState = CLAIM_IDLE;
+    claimSecretKey[0] = '\0';
+
+    if (isUnclaimedEmail(email)) {
+        clearOwner();
+        return;
+    }
+
+    if (claimed && strcmp(ownerEmail, email) == 0)
+        return;
+
+    snprintf(ownerEmail, sizeof(ownerEmail), "%s", email);
+    claimed = true;
+    prefs.begin(NVS_NAMESPACE, false);
+    prefs.putString(NVS_EMAIL_KEY, ownerEmail);
+    prefs.end();
+    modulesDirty = true;
 }
 
 static void loadModules(JsonArrayConst arr) {
@@ -333,33 +344,6 @@ static void processSharedAttributes(const JsonObjectConst &data) {
 
     if (data.containsKey("email"))
         setOwner(data["email"] | "");
-
-    if (data["deleted"].is<JsonArrayConst>()) {
-        for (JsonVariantConst key : data["deleted"].as<JsonArrayConst>()) {
-            const char *deletedKey = key.as<const char *>();
-            if (deletedKey == nullptr)
-                continue;
-            if (strcmp(deletedKey, "email") == 0) {
-                clearOwner();
-                claimState = CLAIM_IDLE;
-                claimSecretKey[0] = '\0';
-            }
-            if (strcmp(deletedKey, "association") == 0)
-                linkCount = 0;
-        }
-    }
-}
-
-static void processSharedRequest(const JsonObjectConst &data) {
-    processSharedAttributes(data);
-
-    if (!data.containsKey("email")) {
-        clearOwner();
-        claimState = CLAIM_IDLE;
-        claimSecretKey[0] = '\0';
-    }
-    if (!data.containsKey("association"))
-        linkCount = 0;   // optional, same reasoning for the links
 }
 
 static void requestTimedOut() {
@@ -658,7 +642,7 @@ void tb_update() {
 
     if (!attrRequested && (int32_t)(millis() - nextAttrRequestMs) >= 0) {
         static const Attribute_Request_Callback<MAX_ATTRIBUTE_FIELDS> requestCallback(
-            &processSharedRequest, REQUEST_TIMEOUT_MICROSECONDS, &requestTimedOut,
+            &processSharedAttributes, REQUEST_TIMEOUT_MICROSECONDS, &requestTimedOut,
             SHARED_ATTRIBUTES_LIST);
         if (attrRequest.Shared_Attributes_Request(requestCallback)) {
             attrRequested = true;
